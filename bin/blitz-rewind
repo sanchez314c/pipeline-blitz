@@ -1,0 +1,106 @@
+#!/bin/bash
+# blitz-rewind — Reconstruct git history with backdated commits
+# Uses decompose.py to analyze file timestamps and create realistic commit history
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+LIB_DIR="$(dirname "$SCRIPT_DIR")/lib"
+REPO_PATH="${1:-}"
+PROJECT_INDEX="${2:-}"
+TOTAL_PROJECTS="${3:-}"
+
+if [ -z "$REPO_PATH" ] || [ ! -d "$REPO_PATH" ]; then
+  echo "Usage: blitz-rewind <repo-path> [project-index] [total-projects]"
+  exit 1
+fi
+
+REPO_NAME=$(basename "$REPO_PATH")
+echo "Rewinding: $REPO_NAME"
+
+# Generate commit plan
+DECOMPOSE_CMD=("$REPO_PATH")
+[ -n "$PROJECT_INDEX" ] && DECOMPOSE_CMD+=("--index" "$PROJECT_INDEX")
+[ -n "$TOTAL_PROJECTS" ] && DECOMPOSE_CMD+=("--total" "$TOTAL_PROJECTS")
+
+PLAN=$(python3 "$LIB_DIR/decompose.py" "${DECOMPOSE_CMD[@]}")
+
+if echo "$PLAN" | python3 -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if 'error' not in d else 1)" 2>/dev/null; then
+  : # plan is good
+else
+  echo "ERROR: decompose.py failed for $REPO_NAME"
+  echo "$PLAN"
+  exit 1
+fi
+
+COMMIT_COUNT=$(echo "$PLAN" | python3 -c "import json,sys; print(json.load(sys.stdin)['total_commits'])")
+echo "Plan: $COMMIT_COUNT commits"
+
+# Wipe existing git if present
+if [ -d "$REPO_PATH/.git" ]; then
+  rm -rf "$REPO_PATH/.git"
+fi
+
+# Init fresh repo
+cd "$REPO_PATH" || exit 1
+git init -q
+git branch -m main 2>/dev/null
+
+# Execute commits from plan
+echo "$PLAN" | python3 -c "
+import json, sys, subprocess, os
+
+plan = json.load(sys.stdin)
+repo = plan['repo_path']
+os.chdir(repo)
+
+for i, commit in enumerate(plan['commits']):
+    msg = commit['message']
+    date = commit['date']
+    files = commit['files']
+
+    # Add files
+    for f in files:
+        fpath = os.path.join(repo, f)
+        if os.path.exists(fpath):
+            subprocess.run(['git', 'add', f], capture_output=True)
+
+    # Check if anything staged
+    result = subprocess.run(['git', 'diff', '--cached', '--quiet'], capture_output=True)
+    if result.returncode == 0:
+        # Nothing staged, try adding all remaining
+        subprocess.run(['git', 'add', '-A'], capture_output=True)
+        result = subprocess.run(['git', 'diff', '--cached', '--quiet'], capture_output=True)
+        if result.returncode == 0:
+            continue
+
+    # Commit with backdated timestamps
+    env = os.environ.copy()
+    env['GIT_AUTHOR_DATE'] = date
+    env['GIT_COMMITTER_DATE'] = date
+    env['GIT_AUTHOR_NAME'] = 'Jason Paul Michaels'
+    env['GIT_AUTHOR_EMAIL'] = 'jason@jasonpaulmichaels.co'
+    env['GIT_COMMITTER_NAME'] = 'Jason Paul Michaels'
+    env['GIT_COMMITTER_EMAIL'] = 'jason@jasonpaulmichaels.co'
+
+    result = subprocess.run(
+        ['git', 'commit', '-m', msg],
+        env=env, capture_output=True, text=True
+    )
+    status = 'OK' if result.returncode == 0 else 'SKIP'
+    print(f'  [{i+1}/{len(plan[\"commits\"])}] {status} — {date[:10]} — {msg}')
+"
+
+# Catch any remaining unstaged files
+cd "$REPO_PATH" || exit 1
+REMAINING=$(git status --porcelain 2>/dev/null | wc -l)
+if [ "$REMAINING" -gt 0 ]; then
+  LAST_DATE=$(echo "$PLAN" | python3 -c "import json,sys; commits=json.load(sys.stdin)['commits']; print(commits[-1]['date'])")
+  git add -A
+  GIT_AUTHOR_DATE="$LAST_DATE" GIT_COMMITTER_DATE="$LAST_DATE" \
+    GIT_AUTHOR_NAME="Jason Paul Michaels" GIT_AUTHOR_EMAIL="jason@jasonpaulmichaels.co" \
+    GIT_COMMITTER_NAME="Jason Paul Michaels" GIT_COMMITTER_EMAIL="jason@jasonpaulmichaels.co" \
+    git commit -m "chore: remaining files and configuration" 2>/dev/null
+fi
+
+FINAL_COUNT=$(git log --oneline 2>/dev/null | wc -l)
+echo "Rewind complete: $FINAL_COUNT commits created for $REPO_NAME"

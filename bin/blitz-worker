@@ -1,0 +1,49 @@
+#!/bin/bash
+# blitz-worker — Runs inside each kitty tab
+# Launches repopipeline on a repo, signals when ready for review
+set -euo pipefail
+
+REPO_PATH="${1:-}"
+
+if [ -z "$REPO_PATH" ] || [ ! -d "$REPO_PATH" ]; then
+  echo "BLITZ:ERROR — Invalid repo path: $REPO_PATH"
+  exit 1
+fi
+
+REPO_NAME=$(basename "$REPO_PATH")
+
+echo "BLITZ:PIPELINE_START — $REPO_NAME"
+echo "════════════════════════════════════════"
+echo "  Pipeline Blitz Worker"
+echo "  Repo: $REPO_NAME"
+echo "  Path: $REPO_PATH"
+echo "════════════════════════════════════════"
+
+cd "$REPO_PATH" || exit 1
+
+# Run repopipeline autonomously
+claude --dangerously-skip-permissions -p "/repopipeline $(pwd)"
+PIPELINE_EXIT=$?
+
+if [ $PIPELINE_EXIT -ne 0 ]; then
+  echo "BLITZ:PIPELINE_FAILED — $REPO_NAME (exit code: $PIPELINE_EXIT)"
+  # Write failure flag
+  echo "FAILED" > "$REPO_PATH/.blitz-status"
+  exit 1
+fi
+
+# Signal ready for review
+echo "REVIEW_READY" > "$REPO_PATH/.blitz-status"
+echo ""
+echo "BLITZ:REVIEW_READY — $REPO_NAME"
+echo "════════════════════════════════════════"
+echo "  Pipeline complete. Waiting for review."
+echo "════════════════════════════════════════"
+
+# Wait for approval (dispatcher will handle post-approve)
+# Worker just needs to stay alive until dispatcher takes over
+while [ -f "$REPO_PATH/.blitz-status" ]; do
+  sleep 5
+done
+
+echo "BLITZ:DONE — $REPO_NAME"

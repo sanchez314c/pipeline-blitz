@@ -1,0 +1,58 @@
+#!/bin/bash
+# blitz-post-approve — Post-review automation
+# Creates GitHub repo, pushes with rewind history, moves folder via code-buddy
+set -euo pipefail
+
+REPO_PATH="${1:-}"
+GITHUB_USER="${BLITZ_GITHUB_USER:-sanchez314c}"
+
+if [ -z "$REPO_PATH" ] || [ ! -d "$REPO_PATH" ]; then
+  echo "Usage: blitz-post-approve <repo-path>"
+  exit 1
+fi
+
+REPO_NAME=$(basename "$REPO_PATH")
+echo "Shipping: $REPO_NAME"
+
+cd "$REPO_PATH" || exit 1
+
+# Ensure git is initialized (blitz-rewind should have done this)
+if [ ! -d .git ]; then
+  echo "ERROR: No git repo. Run blitz-rewind first."
+  exit 1
+fi
+
+# Create GitHub repo (or use existing)
+echo "Creating GitHub repo..."
+if gh repo view "$GITHUB_USER/$REPO_NAME" > /dev/null 2>&1; then
+  echo "Repo exists on GitHub. Force pushing new history."
+  git remote remove origin 2>/dev/null
+  git remote add origin "https://github.com/$GITHUB_USER/$REPO_NAME.git"
+  git push -u origin main --force 2>&1
+else
+  DESCRIPTION="$(head -5 README.md 2>/dev/null | grep -v "^#\|^$\|^\[" | head -1 | head -c 200 || true)"
+  gh repo create "$GITHUB_USER/$REPO_NAME" --public \
+    --description "${DESCRIPTION:-Pipeline Blitz project}" \
+    --source . --push 2>&1
+fi
+
+PUSH_EXIT=$?
+if [ $PUSH_EXIT -ne 0 ]; then
+  echo "ERROR: GitHub push failed for $REPO_NAME"
+  exit 1
+fi
+
+echo "Pushed to https://github.com/$GITHUB_USER/$REPO_NAME"
+
+# Move via code-buddy
+if command -v code-buddy > /dev/null 2>&1; then
+  code-buddy move "$REPO_NAME" shipped 2>&1
+  echo "Moved $REPO_NAME to SHIPPED"
+else
+  echo "WARNING: code-buddy not found. Move repo manually."
+fi
+
+# Clean up blitz flags
+rm -f "$REPO_PATH/.blitz-status" "$REPO_PATH/.blitz-review-ready"
+
+echo "Ship complete: $REPO_NAME"

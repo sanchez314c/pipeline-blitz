@@ -1,0 +1,62 @@
+#!/bin/bash
+# ═══════════════════════════════════════════════════════════════
+#  PIPELINE BLITZ — Parallel repo pipeline + git-rewind + ship
+#  https://github.com/sanchez314c/pipeline-blitz
+# ═══════════════════════════════════════════════════════════════
+set -eo pipefail
+
+VERSION="1.0.0"
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+
+B='\033[1m' N='\033[0m'
+
+case "${1:-help}" in
+  start)
+    echo -e "${B}Pipeline Blitz v${VERSION}${N}"
+    echo -e "─────────────────────────────────"
+    "$SCRIPT_DIR/blitz-dispatch" start "$2"
+    ;;
+  rewind)
+    if [ -z "$2" ]; then
+      echo "Usage: blitz rewind <repo-path> [index] [total]"
+      exit 1
+    fi
+    "$SCRIPT_DIR/blitz-rewind" "$2" "$3" "$4"
+    ;;
+  ship)
+    if [ -z "$2" ]; then
+      echo "Usage: blitz ship <repo-path>"
+      exit 1
+    fi
+    "$SCRIPT_DIR/blitz-post-approve" "$2"
+    ;;
+  analyze)
+    if [ -z "$2" ]; then
+      echo "Usage: blitz analyze <repo-path>"
+      exit 1
+    fi
+    python3 "$SCRIPT_DIR/../lib/decompose.py" "$2" ${3:+--index "$3"} ${4:+--total "$4"}
+    ;;
+  status)
+    "$SCRIPT_DIR/blitz-dispatch" status
+    ;;
+  kill)
+    "$SCRIPT_DIR/blitz-dispatch" kill
+    ;;
+  version)
+    echo "pipeline-blitz $VERSION"
+    ;;
+  help|*)
+    echo -e "${B}Pipeline Blitz${N} v${VERSION}"
+    echo "Parallel repo pipeline + git history reconstruction + GitHub shipping"
+    echo ""
+    echo "Commands:"
+    echo "  start [dir]              Launch parallel pipeline on all QUEUE repos"
+    echo "  rewind <path> [i] [n]    Reconstruct git history for a single repo"
+    echo "  ship <path>              Push to GitHub and move to SHIPPED"
+    echo "  analyze <path> [i] [n]   Preview commit decomposition (dry run)"
+    echo "  status                   Show running blitz state"
+    echo "  kill                     Stop all blitz workers"
+    echo "  version                  Show version"
+    ;;
+esac

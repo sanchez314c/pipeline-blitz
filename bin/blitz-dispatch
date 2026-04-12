@@ -1,0 +1,188 @@
+#!/bin/bash
+# shellcheck source=../lib/queue.sh
+# shellcheck source=../lib/kitty-ipc.sh
+# blitz-dispatch — Queue manager and kitty tab orchestrator
+# Spawns parallel pipeline sessions, monitors for review, manages queue
+set -eo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+BLITZ_DIR="$(dirname "$SCRIPT_DIR")"
+LIB_DIR="$BLITZ_DIR/lib"
+
+# Load libraries
+source "$LIB_DIR/queue.sh"
+source "$LIB_DIR/kitty-ipc.sh"
+
+# Config
+MAX_PARALLEL="${BLITZ_MAX_PARALLEL:-6}"
+POLL_INTERVAL="${BLITZ_POLL_INTERVAL:-30}"
+STATE_FILE="/tmp/blitz-state.json"
+
+C='\033[0;36m' G='\033[0;32m' Y='\033[0;33m' R='\033[0;31m' B='\033[1m' N='\033[0m'
+
+# Track active workers: WID|REPO_PATH|REPO_NAME|STATUS
+declare -A WORKERS
+
+write_state() {
+  python3 -c "
+import json
+state = {
+    'active': ${#WORKERS[@]},
+    'queue_remaining': $(queue_len),
+    'max_parallel': $MAX_PARALLEL,
+    'workers': {}
+}
+print(json.dumps(state, indent=2))
+" > "$STATE_FILE"
+}
+
+spawn_worker() {
+  local repo_path="$1"
+  local repo_name
+  repo_name=$(basename "$repo_path")
+
+  echo -e "${C}Spawning worker: $repo_name${N}"
+
+  local wid
+  wid=$(kitty_launch_tab "$repo_name" "$repo_path" "$SCRIPT_DIR/blitz-worker '$repo_path'")
+
+  if [ -n "$wid" ]; then
+    WORKERS["$wid"]="$repo_path|$repo_name|running"
+    echo -e "${G}Worker $repo_name started (WID: $wid)${N}"
+  else
+    echo -e "${R}Failed to spawn worker for $repo_name${N}"
+  fi
+}
+
+check_workers() {
+  for wid in "${!WORKERS[@]}"; do
+    IFS='|' read -r repo_path repo_name status <<< "${WORKERS[$wid]}"
+
+    # Check for review-ready flag
+    if [ "$status" = "running" ] && [ -f "$repo_path/.blitz-status" ]; then
+      local blitz_status
+      blitz_status=$(cat "$repo_path/.blitz-status" 2>/dev/null)
+
+      if [ "$blitz_status" = "REVIEW_READY" ]; then
+        WORKERS["$wid"]="$repo_path|$repo_name|review"
+        kitty_set_title "$wid" "[REVIEW] $repo_name"
+
+        # Desktop notification
+        notify-send "Pipeline Blitz" "$repo_name is ready for review" 2>/dev/null
+
+        echo -e "${Y}[REVIEW READY] $repo_name${N}"
+
+      elif [ "$blitz_status" = "FAILED" ]; then
+        WORKERS["$wid"]="$repo_path|$repo_name|failed"
+        kitty_set_title "$wid" "[FAILED] $repo_name"
+        echo -e "${R}[FAILED] $repo_name${N}"
+      fi
+    fi
+  done
+}
+
+approve_worker() {
+  local wid="$1"
+  IFS='|' read -r repo_path repo_name status <<< "${WORKERS[$wid]}"
+
+  echo -e "${G}Approving: $repo_name${N}"
+
+  # Run rewind
+  kitty_set_title "$wid" "[REWIND] $repo_name"
+  "$SCRIPT_DIR/blitz-rewind" "$repo_path"
+
+  # Run post-approve
+  kitty_set_title "$wid" "[SHIPPING] $repo_name"
+  "$SCRIPT_DIR/blitz-post-approve" "$repo_path"
+
+  # Clean up and spawn next
+  rm -f "$repo_path/.blitz-status"
+  unset 'WORKERS[$wid]'
+  kitty_close_tab "$wid"
+
+  # Spawn next from queue
+  local next
+  next=$(queue_pop)
+  if [ -n "$next" ]; then
+    spawn_worker "$next"
+  fi
+
+  write_state
+}
+
+dispatch() {
+  local portfolio_dir="$1"
+
+  echo -e "${B}Pipeline Blitz — Dispatch${N}"
+  echo -e "─────────────────────────────────"
+
+  # Initialize queue
+  local total
+  total=$(queue_init "$portfolio_dir")
+  echo -e "Queue: ${C}$total repos${N}"
+  echo -e "Parallel: ${C}$MAX_PARALLEL${N}"
+  echo ""
+
+  # Launch kitty window
+  echo "Launching Kitty..."
+  if ! kitty_launch_window; then
+    echo -e "${R}Failed to launch Kitty window${N}"
+    exit 1
+  fi
+  echo -e "${G}Kitty ready. Socket: $BLITZ_SOCK${N}"
+
+  # Spawn initial batch
+  local spawned=0
+  while [ $spawned -lt "$MAX_PARALLEL" ]; do
+    local repo
+    repo=$(queue_pop)
+    [ -z "$repo" ] && break
+    spawn_worker "$repo"
+    spawned=$((spawned + 1))
+  done
+
+  echo ""
+  echo -e "${G}$spawned workers launched. Monitoring...${N}"
+  echo -e "Remaining in queue: $(queue_len)"
+  echo ""
+
+  write_state
+
+  # Monitor loop
+  while [ "${#WORKERS[@]}" -gt 0 ] || [ "$(queue_len)" -gt 0 ]; do
+    check_workers
+    write_state
+
+    # Report status
+    local running=0 review=0 failed=0
+    for wid in "${!WORKERS[@]}"; do
+      IFS='|' read -r _ _ status <<< "${WORKERS[$wid]}"
+      case "$status" in
+        running) running=$((running + 1)) ;;
+        review)  review=$((review + 1)) ;;
+        failed)  failed=$((failed + 1)) ;;
+      esac
+    done
+
+    if [ $review -gt 0 ]; then
+      echo -e "${Y}[$review READY FOR REVIEW]${N} | Running: $running | Queue: $(queue_len) | Failed: $failed"
+    fi
+
+    sleep "$POLL_INTERVAL"
+  done
+
+  echo ""
+  echo -e "${G}Pipeline Blitz complete. All repos processed.${N}"
+  kitty_kill_blitz
+}
+
+# Entry
+case "${1:-}" in
+  start)   dispatch "${2:-$(python3 -c "import json; print(json.load(open('$HOME/.code-buddy/config.json')).get('portfolio_dir',''))" 2>/dev/null)}" ;;
+  status)  python3 -m json.tool < "$STATE_FILE" 2>/dev/null ;;
+  approve) approve_worker "$2" ;;
+  kill)    kitty_kill_blitz; echo "Blitz killed." ;;
+  *)
+    echo "Usage: blitz-dispatch [start|status|approve <wid>|kill]"
+    ;;
+esac
