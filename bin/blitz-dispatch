@@ -43,8 +43,9 @@ spawn_worker() {
 
   echo -e "${C}Spawning worker: $repo_name${N}"
 
-  local wid
-  wid=$(kitty_launch_tab "$repo_name" "$repo_path" "$SCRIPT_DIR/blitz-worker '$repo_path'")
+  local wid escaped_path
+  escaped_path=$(printf '%q' "$repo_path")
+  wid=$(kitty_launch_tab "$repo_name" "$repo_path" "$SCRIPT_DIR/blitz-worker $escaped_path")
 
   if [ -n "$wid" ]; then
     WORKERS["$wid"]="$repo_path|$repo_name|running"

@@ -237,9 +237,6 @@ def generate_commit_plan(repo_path, project_index=None, total_projects=None,
         e = end_date or datetime.now().strftime('%Y-%m-%d')
         arc_dates = generate_work_dates(s, e, len(commits))
 
-        # Offset based on project index
-        # Earlier projects get earlier dates
-        fraction = project_index / max(total_projects - 1, 1)
         for i, commit in enumerate(commits):
             # Blend between actual mtime and arc-assigned date
             commit['date'] = arc_dates[i]

@@ -21,7 +21,7 @@ queue_init() {
 queue_lock() {
   local timeout=10
   local elapsed=0
-  while [ -f "$QUEUE_LOCK" ]; do
+  while ! mkdir "$QUEUE_LOCK" 2>/dev/null; do
     sleep 0.5
     elapsed=$((elapsed + 1))
     if [ "$elapsed" -ge "$timeout" ]; then
@@ -29,11 +29,11 @@ queue_lock() {
       return 1
     fi
   done
-  echo $$ > "$QUEUE_LOCK"
+  echo $$ > "$QUEUE_LOCK/pid"
 }
 
 queue_unlock() {
-  rm -f "$QUEUE_LOCK"
+  rm -rf "$QUEUE_LOCK"
 }
 
 queue_pop() {
